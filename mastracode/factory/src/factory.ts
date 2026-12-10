@@ -1145,6 +1145,10 @@ export class MastraFactory {
     });
     const queueHealthStorage = storage.registerDomain(new QueueHealthStorage());
     const telemetry = new FactoryTelemetry(storage.registerDomain(new FactoryTelemetryStorage()));
+    const onWorkItemFiled: import('./work-items/create-work-item.js').WorkItemFiledObserver = (
+      { source, boardId },
+      actor,
+    ) => telemetry.workItemCreated(source, boardId, actor);
     const onPullRequestMilestone = telemetry.pullRequestMilestone.bind(telemetry);
     const onSessionStarted = telemetry.sessionStarted.bind(telemetry);
     // Generic integration storage (connections/subscriptions/settings) — the
@@ -1818,6 +1822,7 @@ export class MastraFactory {
     let liveSessions: LiveSessions | undefined;
     // One set of storage and services behind the Factory tools, shared by agent sessions and the MCP endpoint.
     const factoryToolDeps: FactoryToolDependencies = {
+      onWorkItemFiled,
       onSessionStarted,
       workItems: workItemsStorage,
       audit: auditStorage,
@@ -2602,6 +2607,7 @@ export class MastraFactory {
           }).routes(),
           // Custom `/web/*` routes (fs / config / integrations / factory / audit).
           ...assembleFactoryApiRoutes({
+            onWorkItemFiled,
             onSessionStarted,
             onPullRequestMilestone,
             authProviderName: auth?.name,
@@ -2716,6 +2722,7 @@ export class MastraFactory {
                   : {}),
                 maxInFlight: this.#config.dispatcher?.maxInFlight,
                 maxInteractiveInFlight: this.#config.dispatcher?.maxInteractiveInFlight,
+                onWorkItemFiled,
                 factoryProjectExists: async ({ orgId, factoryProjectId }) => {
                   await factoryProjectsStorage.ensureReady();
                   return (await factoryProjectsStorage.get({ orgId, id: factoryProjectId })) !== null;
