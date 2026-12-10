@@ -41,6 +41,7 @@ import type {
   RegistryModelListEntry,
 } from '../types';
 import { leavesOutputProcessorsToCaller } from './call-output-processors';
+import type { RunOptionSources } from './run-defaults';
 import { createRunMessageList } from './run-message-list';
 
 async function restoreWorkerToolsets(
@@ -292,26 +293,54 @@ export async function resolveRunAgent(
   }
 }
 
-async function rebuildProcessorPipeline(options: {
+const PROCESSOR_OPTIONS = ['inputProcessors', 'outputProcessors', 'errorProcessors'] as const;
+
+/**
+ * The processor lists that replace the Agent's own for a run: those the run took from `defaultOptions`,
+ * resolved again here, and none in place of those the call passed, which no other process has.
+ */
+export async function processorOverrides(
+  agent: any,
+  requestContext: RequestContext,
+  sources: RunOptionSources | undefined,
+): Promise<Partial<Record<(typeof PROCESSOR_OPTIONS)[number], any[]>>> {
+  const defaults = PROCESSOR_OPTIONS.some(name => sources?.[name] === 'defaults')
+    ? await agent.getDefaultOptions?.({ requestContext })
+    : undefined;
+  return Object.fromEntries(
+    PROCESSOR_OPTIONS.map(name => [
+      name,
+      sources?.[name] === 'defaults' ? defaults?.[name] : sources?.[name] === 'call' ? [] : undefined,
+    ]),
+  );
+}
+
+export async function rebuildProcessorPipeline(options: {
   agent: any;
   agentId: string;
   requestContext: RequestContext;
-  emptyErrorProcessorOverride?: boolean;
+  /** Where the run's processor lists came from (`SerializableDurableOptions.optionSources`). */
+  sources?: RunOptionSources;
   processorStates?: Map<string, ProcessorState>;
   /** Set for a run whose call replaced the output processors: the agent's own are neither listed nor used. */
   skipOutputProcessors?: boolean;
   logger?: { error?: (...args: any[]) => void };
 }) {
-  const { agent, agentId, requestContext, emptyErrorProcessorOverride, processorStates, skipOutputProcessors, logger } =
-    options;
+  const { agent, agentId, requestContext, sources, processorStates, skipOutputProcessors, logger } = options;
 
   try {
-    const inputProcessors = await agent.listInputProcessors?.(requestContext);
-    const outputProcessors = skipOutputProcessors ? undefined : await agent.listOutputProcessors?.(requestContext);
-    const errorProcessorOverride = emptyErrorProcessorOverride ? [] : undefined;
-    const errorProcessors = (await agent.__resolveRunErrorProcessors?.(requestContext, errorProcessorOverride))
+    const overrides = await processorOverrides(agent, requestContext, sources);
+    const inputProcessors = await agent.__listInputProcessors?.(requestContext, overrides.inputProcessors);
+    const outputProcessors = skipOutputProcessors
+      ? undefined
+      : await agent.__listOutputProcessors?.(requestContext, overrides.outputProcessors);
+    const errorProcessors = (await agent.__resolveRunErrorProcessors?.(requestContext, overrides.errorProcessors))
       ?.errorProcessors;
-    const llmRequestInputProcessors = await agent.__listLLMRequestProcessors?.(requestContext, errorProcessors);
+    const llmRequestInputProcessors = await agent.__listLLMRequestProcessors?.(
+      requestContext,
+      errorProcessors,
+      overrides.inputProcessors,
+    );
 
     return {
       inputProcessors,
@@ -437,15 +466,15 @@ function resolveBackgroundTasks(
 async function assertNoOutputProcessorsLost(
   agent: Agent<any, any, any, any>,
   agentId: string,
-  input: Pick<DurableAgenticWorkflowInput, 'requestContextEntries'>,
+  input: Pick<DurableAgenticWorkflowInput, 'requestContextEntries' | 'options'>,
   requestContext: RequestContext | undefined,
   cause: unknown,
 ): Promise<void> {
   let outputProcessors: unknown[] | undefined;
   try {
-    outputProcessors = await agent.listOutputProcessors(
-      restoreRequestContext(input.requestContextEntries, requestContext),
-    );
+    const runRequestContext = restoreRequestContext(input.requestContextEntries, requestContext);
+    const overrides = await processorOverrides(agent, runRequestContext, input.options?.optionSources);
+    outputProcessors = await agent.__listOutputProcessors(runRequestContext, overrides.outputProcessors);
   } catch {
     // The same lookup the rebuild needs failed again, so the processors are unknown: fail closed.
     throw new DurableProcessorRebuildError(agentId, cause);
@@ -608,7 +637,7 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
         agent,
         agentId,
         requestContext: resolveRequestContext,
-        emptyErrorProcessorOverride: input.options?.emptyErrorProcessorOverride,
+        sources: input.options?.optionSources,
         processorStates: globalEntry?.processorStates,
         // A run whose call replaced the output processors runs none here, so a failure to list the
         // agent's own must not fail it (the tool-call step skips them the same way).
@@ -835,7 +864,7 @@ export async function rebuildRunToolsFromMastra(options: {
               agent,
               agentId,
               requestContext: resolveRequestContext,
-              emptyErrorProcessorOverride: execOptions?.emptyErrorProcessorOverride,
+              sources: execOptions?.optionSources,
               processorStates: existing?.processorStates,
               logger,
             });

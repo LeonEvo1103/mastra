@@ -323,7 +323,7 @@ import type {
   SerializableModelListEntry,
 } from './durable/types';
 import { fireDurableAbortHooks, fireDurableErrorHooks } from './durable/utils/fire-run-hooks';
-import { DurableProcessorRebuildError } from './durable/utils/resolve-runtime';
+import { DurableProcessorRebuildError, rebuildProcessorPipeline } from './durable/utils/resolve-runtime';
 import { restoreCompletionPolicy } from './durable/utils/restore-completion';
 import { normalizeResumeGenerateArgs } from './durable/utils/resume-generate-args';
 import {
@@ -1911,8 +1911,31 @@ export class Agent<
   async __listLLMRequestProcessors(
     requestContext?: RequestContext,
     errorProcessorOverrides?: ErrorProcessorOrWorkflow[],
+    inputProcessorOverrides?: InputProcessorOrWorkflow[],
   ): Promise<LLMRequestProcessorOrWorkflow[]> {
-    return this.listResolvedLLMRequestProcessors(requestContext, undefined, errorProcessorOverrides);
+    return this.listResolvedLLMRequestProcessors(requestContext, inputProcessorOverrides, errorProcessorOverrides);
+  }
+
+  /**
+   * Returns the input processors a run uses when its options replace the configured ones, as `stream()` does.
+   * @internal — used by durable runs to resolve processors taken from `defaultOptions`.
+   */
+  async __listInputProcessors(
+    requestContext?: RequestContext,
+    overrides?: InputProcessorOrWorkflow[],
+  ): Promise<InputProcessorOrWorkflow[]> {
+    return this.listResolvedInputProcessors(requestContext, overrides);
+  }
+
+  /**
+   * Returns the output processors a run uses when its options replace the configured ones, as `stream()` does.
+   * @internal — used by durable runs to resolve processors taken from `defaultOptions`.
+   */
+  async __listOutputProcessors(
+    requestContext?: RequestContext,
+    overrides?: OutputProcessorOrWorkflow[],
+  ): Promise<OutputProcessorOrWorkflow[]> {
+    return this.listResolvedOutputProcessors(requestContext, overrides);
   }
 
   /**
@@ -2196,7 +2219,9 @@ export class Agent<
         'Execution engine policy is fixed for this Agent instance; conflicting registration defaults were ignored.',
       );
     }
-    if (typeof this.#defaultOptions !== 'function') this.#warnInheritedExecutionOptions(this.#defaultOptions);
+    if (typeof this.#defaultOptions !== 'function') {
+      this.#warnInheritedExecutionOptions(this.#defaultOptions?.eagerToolExecution);
+    }
   }
 
   #warnExecutionPolicy(kind: string, message: string): void {
@@ -2205,18 +2230,19 @@ export class Agent<
     this.logger.warn(`Agent "${this.id}": ${message}`);
   }
 
-  #warnInheritedExecutionOptions(options: { eagerToolExecution?: boolean; stopWhen?: unknown }): void {
+  /** `callStopWhen` is the call's own: the Agent's `defaultOptions` apply on every process. */
+  #warnInheritedExecutionOptions(eagerToolExecution: boolean | undefined, callStopWhen?: unknown): void {
     if (!this.#executionEnginePolicy.inherited) return;
-    if (options.eagerToolExecution === true) {
+    if (eagerToolExecution === true) {
       this.#warnExecutionPolicy(
         'eager',
         'Mastra-inherited execution engine policy does not support eagerToolExecution.',
       );
     }
-    if (this.#executionEnginePolicy.engine === 'evented' && options.stopWhen !== undefined) {
+    if (this.#executionEnginePolicy.engine === 'evented' && callStopWhen !== undefined) {
       this.#warnExecutionPolicy(
         'stopWhen',
-        'Mastra-inherited evented execution does not carry stopWhen to another process. Set maxSteps to bound the run across processes.',
+        "Mastra-inherited evented execution does not carry a stopWhen passed to the call to another process. Set it in the Agent's defaultOptions to apply it on every process.",
       );
     }
   }
@@ -10422,7 +10448,7 @@ export class Agent<
   ) {
     await this.#validateRequestContext(options?.requestContext);
     const defaultOptions = await this.getDefaultOptions({ requestContext: options?.requestContext });
-    this.#warnInheritedExecutionOptions(defaultOptions);
+    this.#warnInheritedExecutionOptions(defaultOptions?.eagerToolExecution);
     const merged = deepMerge(
       withDefaultToolCallConcurrencyLimit(defaultOptions, options) as Record<string, unknown>,
       (withDefinedToolHooks(options) ?? {}) as Record<string, unknown>,
@@ -13844,23 +13870,22 @@ export class Agent<
     const backgroundTasksConfig = this.getBackgroundTasksConfig?.();
     const backgroundTaskManager = this.#mastra?.backgroundTaskManager;
 
-    let inputProcessors: any[] = [];
-    let llmRequestInputProcessors: any[] = [];
-    let outputProcessors: any[] = [];
-    let errorProcessors: any[] = [];
-    try {
-      inputProcessors = (await (wrapped as any).listInputProcessors?.(requestContext)) ?? [];
-      llmRequestInputProcessors = (await (wrapped as any).__listLLMRequestProcessors?.(requestContext)) ?? [];
-      outputProcessors = (await (wrapped as any).listOutputProcessors?.(requestContext)) ?? [];
-      errorProcessors = (await (wrapped as any).listErrorProcessors?.(requestContext)) ?? [];
-    } catch (error) {
-      // Running the recovered turn without its processors would silently skip guardrails.
-      this.#mastra?.getLogger?.()?.error?.(`[DurableAgent] recover(${runId}) processor resolution failed: ${error}`);
-      throw new DurableProcessorRebuildError(this.id, error);
-    }
+    // Running the recovered turn without its processors would silently skip guardrails, so this throws.
+    const {
+      inputProcessors = [],
+      llmRequestInputProcessors = [],
+      outputProcessors = [],
+      errorProcessors = [],
+      processorStates,
+    } = await rebuildProcessorPipeline({
+      agent: wrapped,
+      agentId: this.id,
+      requestContext,
+      sources: workflowInput.options?.optionSources,
+      logger: this.#mastra?.getLogger?.(),
+    });
     executionFence.throwIfLost();
 
-    const processorStates = new Map<string, any>();
     const origAgentSpanData = workflowInput.agentSpanData as ExportedSpan<SpanType.AGENT_RUN> | undefined;
     const origModelSpanData = workflowInput.modelSpanData as ExportedSpan<SpanType.MODEL_GENERATION> | undefined;
     let recoverAgentSpan: Span<SpanType.AGENT_RUN> | undefined;
@@ -14924,7 +14949,10 @@ export class Agent<
       withDefaultToolCallConcurrencyLimit(defaultOptions ?? {}, options) as Record<string, unknown>,
       (options ?? {}) as Record<string, unknown>,
     ) as DurableAgentStreamOptions<TOutput>;
-    this.#warnInheritedExecutionOptions(resolvedOptions);
+    this.#warnInheritedExecutionOptions(
+      (resolvedOptions as AgentExecutionOptionsBase<TOutput>).eagerToolExecution,
+      options?.stopWhen,
+    );
     // Actor is a per-call trust signal, so an explicit value replaces the
     // default actor as a whole rather than inheriting any of its fields.
     if (options?.actor !== undefined) {
