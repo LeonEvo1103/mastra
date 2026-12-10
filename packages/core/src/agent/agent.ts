@@ -322,7 +322,7 @@ import type {
   RunRegistryEntry,
   SerializableModelListEntry,
 } from './durable/types';
-import { fireDurableRunHooks } from './durable/utils/fire-run-hooks';
+import { fireDurableErrorHooks } from './durable/utils/fire-run-hooks';
 import { DurableProcessorRebuildError } from './durable/utils/resolve-runtime';
 import { restoreCompletionPolicy } from './durable/utils/restore-completion';
 import { normalizeResumeGenerateArgs } from './durable/utils/resume-generate-args';
@@ -362,7 +362,6 @@ import { modelSpanAttributes } from './model-span-attributes';
 import { PlainAgentExecutionEngine } from './plain-execution-engine';
 import { throwAgentRequestContextValidationError } from './request-context-validation';
 import { buildResumeSpanInput } from './resume-span-input';
-import { runHookError, runHookEventId } from './run-hooks';
 import type { RunHooks } from './run-hooks';
 import { whenRunStepsSettle } from './run-lease-fence';
 import { AGENT_LEASE_RENEW_INTERVAL_MS, AGENT_LEASE_TTL_MS } from './run-ownership';
@@ -14002,7 +14001,7 @@ export class Agent<
     const entry = getRunRegistryEntry(runId, this.#mastra);
     const claim = getExecutionClaim(entry?.requestContext, runId);
     const memoryInfo = this.executionRunRegistry.getMemoryInfo(runId);
-    await fireDurableRunHooks(
+    await fireDurableErrorHooks(
       {
         mastra: this.#mastra,
         agent: this,
@@ -14013,9 +14012,7 @@ export class Agent<
         requestContext: () => entry?.requestContext ?? new RequestContext(),
         logger: this.logger,
       },
-      'onError',
-      runHookEventId(runId, 'error'),
-      () => ({ error: runHookError(error), totalUsage: {} }),
+      error,
     );
     const event = {
       type: AgentStreamEventTypes.ERROR,
