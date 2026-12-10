@@ -146,6 +146,10 @@ export {
   emitErrorEvent,
   emitAbortEvent,
   emitSuspendedEvent,
+  durableFinishEvent,
+  durableReportModel,
+  durableReportSteps,
+  durableStepFinishEvent,
   type DurableStreamAdapterOptions as StreamAdapterOptions,
   type DurableStreamAdapterResult as StreamAdapterResult,
 } from './stream-adapter';
@@ -232,7 +236,12 @@ export {
   fireDurableStepFinishHooks,
   type DurableRunHookRun,
 } from './utils/fire-run-hooks';
-export { restoreRunDefaults, type RunOptionSources } from './utils/run-defaults';
+export {
+  callerReportCallbacks,
+  restoreRunDefaults,
+  runOptionSources,
+  type RunOptionSources,
+} from './utils/run-defaults';
 
 // Workflow creation
 export {

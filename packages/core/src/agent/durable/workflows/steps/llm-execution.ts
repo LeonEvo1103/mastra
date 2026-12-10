@@ -676,6 +676,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
             resourceId: typedInput.state?.resourceId,
             requestContext: runRequestContext,
             logger,
+            sources: typedInput.options?.optionSources,
           },
           reportedError,
           addRunHookUsage(runHookUsage(typedInput.accumulatedUsage), runHookUsage(attemptUsage)),
