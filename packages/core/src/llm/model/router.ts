@@ -484,6 +484,7 @@ export class ModelRouterLanguageModel implements MastraLanguageModelV2 {
       apiKey: auth.apiKey ?? '',
       auth,
       headers: modelHeaders,
+      callOptions: sanitizedOptions,
       ...resolved,
     });
 
@@ -548,6 +549,7 @@ export class ModelRouterLanguageModel implements MastraLanguageModelV2 {
       headers: modelHeaders,
       transport: resolvedTransport,
       responsesWebSocket: websocket,
+      callOptions: sanitizedOptions,
       ...resolved,
     });
 
@@ -588,6 +590,7 @@ export class ModelRouterLanguageModel implements MastraLanguageModelV2 {
     websocketKey,
     authScopeKey,
     api,
+    selectionKey,
   }: {
     gatewayId: string;
     modelId: string;
@@ -599,6 +602,7 @@ export class ModelRouterLanguageModel implements MastraLanguageModelV2 {
     websocketKey: string;
     authScopeKey: string;
     api: 'chat' | 'responses';
+    selectionKey?: string;
   }): string {
     cacheKeyHmacSecret ??= Buffer.from(globalThis.crypto.getRandomValues(new Uint8Array(32)));
     return createHmac('sha256', cacheKeyHmacSecret)
@@ -614,6 +618,7 @@ export class ModelRouterLanguageModel implements MastraLanguageModelV2 {
           websocketKey,
           authScopeKey,
           api,
+          ...(selectionKey ? [selectionKey] : []),
         ]),
       )
       .digest('hex');
@@ -628,6 +633,7 @@ export class ModelRouterLanguageModel implements MastraLanguageModelV2 {
     transport,
     responsesWebSocket,
     trackStreamTransport = true,
+    callOptions,
   }: {
     modelId: string;
     providerId: string;
@@ -638,6 +644,7 @@ export class ModelRouterLanguageModel implements MastraLanguageModelV2 {
     responsesWebSocket?: ResponsesWebSocketOptions;
     /** Set false to resolve without replacing the transport handle the next stream reads. */
     trackStreamTransport?: boolean;
+    callOptions?: LanguageModelV2CallOptions;
   }): Promise<GatewayLanguageModel> {
     const resolvedTransport: OpenAITransport = transport ?? 'fetch';
     const websocketKey =
@@ -648,6 +655,21 @@ export class ModelRouterLanguageModel implements MastraLanguageModelV2 {
     const cache = useInstanceCache ? this.instanceGatewayCache : this.getGatewayCache();
     // oxlint-disable-next-line typescript/no-unnecessary-template-expression -- Preserve string coercion at the model-cache key boundary.
     const authScopeKey = useInstanceCache ? `${auth.source ?? ''}` : '';
+    const selection =
+      !this.config.url && this.gateway.selectLanguageModel
+        ? await this.gateway.selectLanguageModel(
+            {
+              modelId,
+              providerId,
+              apiKey,
+              headers,
+              transport: resolvedTransport,
+              responsesWebSocket,
+              ...(this.config.api ? { api: this.config.api } : {}),
+            },
+            callOptions,
+          )
+        : undefined;
     // These models must not outlive the environment-derived endpoint they were built for.
     const gatewayUrl =
       !this.config.url &&
@@ -666,6 +688,7 @@ export class ModelRouterLanguageModel implements MastraLanguageModelV2 {
       websocketKey,
       authScopeKey,
       api: this.config.api || 'chat',
+      selectionKey: selection?.cacheKey,
     });
     if (cache.modelInstances.has(key)) {
       if (trackStreamTransport) this.setStreamTransportFromCache({ cache, resolvedTransport, key, responsesWebSocket });
@@ -718,14 +741,18 @@ export class ModelRouterLanguageModel implements MastraLanguageModelV2 {
       }
     }
 
-    const modelInstance = await this.gateway.resolveLanguageModel({
+    const modelRequest = {
       modelId,
       providerId,
       apiKey,
       headers: requestHeaders,
       transport: resolvedTransport,
       responsesWebSocket,
-    });
+      ...(this.config.api ? { api: this.config.api } : {}),
+    };
+    const modelInstance = await (selection
+      ? selection.resolve(modelRequest)
+      : this.gateway.resolveLanguageModel(modelRequest));
     const gatewayTransport = readGatewayStreamTransport(modelInstance);
     cache.modelInstances.set(key, modelInstance);
     if (gatewayTransport) {
